@@ -24,10 +24,45 @@ Right digits
 12 : higher light
 
 */
-// ============== CLOCK IMPLEMENTATION ================
-#include <WiFi.h>
-#include "time.h"
 
+// ======================= WIFI =======================
+#include <WiFi.h>
+#include "wifi_credentials.h"
+
+// ===== CLOCK IMPLEMENTATION & WIFI RECONNECT ========
+#include <time.h>
+
+unsigned long lastSyncAttempt = 0;
+const unsigned long syncInterval = 24UL * 60UL * 60UL * 1000UL; // 24 hours
+const unsigned long wifiRetryInterval = 30000;                  // 30 seconds
+unsigned long lastWiFiRetry = 0;
+bool wasConnected = false;
+
+unsigned long lastColonToggle = 0;
+const unsigned long colonPeriod = 500; // 500 ms on, 500 ms off\
+
+bool colonOn = true;
+
+// =====================SETTINGS======================
+struct Settings
+{
+  int clockMode = 1;
+
+  bool twelveHour = true;
+
+  uint8_t brightness = 128;
+
+  String text = "HELLO WORLD";
+};
+
+Settings settings;
+
+// ======================= NTP =======================
+const char *ntpServer = "pool.ntp.org";
+
+// Pacific Time
+const long gmtOffset_sec = -8 * 3600;
+const int daylightOffset_sec = 3600;
 
 // ======================= PINS =======================
 int clkPin = 18;
@@ -40,10 +75,16 @@ int buzzerPin = 23;
 hw_timer_t *timer = NULL;
 
 // ======================= DISPLAY DATA =======================
+String inputString = "000000";
+
 volatile uint16_t dataWords[3] = {
     0b1101100110000101,
     0b1111010101011111,
     0b1111010011010110};
+
+volatile uint16_t w0;
+volatile uint16_t w1;
+volatile uint16_t w2;
 
 volatile int currentByte = 0;
 volatile int currentBit = 15;
@@ -52,7 +93,6 @@ volatile bool clkState = false;
 volatile bool bit = 1;
 
 // ======================= SCROLL SYSTEM =======================
-String inputString = "CLAAAY";
 
 int scrollPos = 0;
 unsigned long lastScrollTime = 0;
@@ -242,21 +282,166 @@ uint16_t encodeChar(char c, int i)
 }
 
 // ============================================================
+// CONNECT TO NETWORK
+// ============================================================
+void connectWiFi()
+{
+  Serial.print("Connecting to WiFi");
+
+  WiFi.begin(ssid, password);
+
+  while (WiFi.status() != WL_CONNECTED)
+  {
+    delay(500);
+    Serial.print(".");
+  }
+
+  Serial.println();
+  Serial.println("WiFi connected");
+}
+
+// ============================================================
+// HANDLE NTP TIME
+// ============================================================
+void getNTPTime()
+{
+  configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+
+  struct tm timeinfo;
+
+  Serial.print("Waiting for NTP");
+
+  while (!getLocalTime(&timeinfo))
+  {
+    Serial.print(".");
+    delay(500);
+  }
+
+  Serial.println();
+  Serial.println("NTP synchronized");
+
+  Serial.printf("Epoch = %ld\n", time(nullptr));
+
+  Serial.printf("Current time = %02d:%02d:%02d\n",
+                timeinfo.tm_hour,
+                timeinfo.tm_min,
+                timeinfo.tm_sec);
+}
+
+// ============================================================
+// Synchronize the clock
+// ============================================================
+void synchronizeClock()
+{
+  Serial.println("Synchronizing clock...");
+
+  configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+
+  struct tm timeinfo;
+
+  if (getLocalTime(&timeinfo, 10000))
+  {
+    Serial.println("Clock synchronized.");
+    lastSyncAttempt = millis();
+  }
+  else
+  {
+    Serial.println("Synchronization failed.");
+  }
+}
+
+// ============================================================
+// Initially set the display string
+// ============================================================
+void setupDisplay()
+{
+  if (settings.clockMode == 0)
+  {
+    inputString = settings.text;
+    return;
+  }
+
+  struct tm timeinfo;
+
+  if (!getLocalTime(&timeinfo) && settings.clockMode == 1)
+  {
+    Serial.println("getLocalTime failed");
+    inputString = "000000";
+    return;
+  }
+
+  else
+  {
+    char buf[7];
+    if (settings.twelveHour)
+    {
+      int hour = timeinfo.tm_hour % 12;
+      if (hour == 0)
+        hour = 12;
+      sprintf(buf, "%02d%02d%02d",
+              hour,
+              timeinfo.tm_min,
+              timeinfo.tm_sec);
+    }
+    else
+    {
+      sprintf(buf, "%02d%02d%02d",
+              timeinfo.tm_hour,
+              timeinfo.tm_min,
+              timeinfo.tm_sec);
+    }
+
+    inputString = buf;
+
+    Serial.println(inputString);
+  }
+}
+
+// ============================================================
 // PACK 6 CHARS → 3x 16-bit WORDS
 // ============================================================
 void encodeAndPack()
 {
   int len = inputString.length();
 
-  for (int i = 0; i < 6; i++)
+  if (len <= 6)
   {
-    char c = inputString[(scrollPos + i) % len];
-    displayChars[i] = encodeChar(c, i);
+    for (int i = 0; i < 6; i++)
+    {
+      char displayChar = ' ';
+
+      if (i < len)
+        displayChar = inputString[i];
+
+      displayChars[i] = encodeChar(displayChar, i);
+    }
+  }
+  else
+  {
+    String scrollString = inputString + " ";
+    int scrollLen = scrollString.length();
+
+    for (int i = 0; i < 6; i++)
+    {
+      char displayChar =
+          scrollString[(scrollPos + i) % scrollLen];
+
+      displayChars[i] = encodeChar(displayChar, i);
+    }
   }
 
-  uint16_t w0 = (displayChars[0] | displayChars[1]);
-  uint16_t w1 = (displayChars[2] | displayChars[3]);
-  uint16_t w2 = (displayChars[4] | displayChars[5]);
+  w0 = (displayChars[0] | displayChars[1]);
+  w1 = (displayChars[2] | displayChars[3]);
+  w2 = (displayChars[4] | displayChars[5]);
+
+  const uint16_t colonMask = (1 << 4) | (1 << 8);
+  // Only blink the colon in clock mode
+  if (settings.clockMode == 1 && !colonOn)
+  {
+    w0 ^= colonMask;
+    w1 ^= colonMask;
+    w2 ^= colonMask;
+  }
 
   dataWords[0] = w0;
   dataWords[1] = w1;
@@ -311,6 +496,7 @@ void IRAM_ATTR onClock()
 // ---------------- SETUP ----------------
 void setup()
 {
+  Serial.begin(115200);
 
   pinMode(clkPin, OUTPUT);
   pinMode(sdiPin, OUTPUT);
@@ -327,22 +513,26 @@ void setup()
 
   ledcSetup(pwmChannel, pwmFreq, pwmResolution);
   ledcAttachPin(oePin, pwmChannel);
-  ledcWrite(pwmChannel, 128);
+  ledcWrite(pwmChannel, settings.brightness);
+
+  connectWiFi();
+  getNTPTime();
+  setupDisplay();
+  encodeAndPack();
 
   timer = timerBegin(0, 80, true);
   timerAttachInterrupt(timer, &onClock, true);
   timerAlarmWrite(timer, 500, true);
   timerAlarmEnable(timer);
-  encodeAndPack();
   lastScrollTime = millis();
 }
 
-// ============================================================
-// LOOP (SCROLL ENGINE)
-// ============================================================
 void loop()
 {
 
+  // ============================================================
+  // LOOP (SCROLL ENGINE)
+  // ============================================================
   unsigned long now = millis();
 
   // initial hold (first 6 chars)
@@ -365,4 +555,83 @@ void loop()
     scrollPos = (scrollPos + 1) % inputString.length();
     encodeAndPack();
   }
+
+  // ============================================================
+  // Colon blink
+  // ============================================================
+  if (settings.clockMode == 1 && millis() - lastColonToggle >= colonPeriod)
+  {
+    lastColonToggle = millis();
+    colonOn = !colonOn;
+
+    encodeAndPack();
+  }
+
+  // ============================================================
+  // Update the clock time
+  // ============================================================
+  struct tm timeinfo;
+  if (settings.clockMode == 1)
+  {
+    if (getLocalTime(&timeinfo))
+    {
+      char buf[7];
+
+      if (settings.twelveHour)
+      {
+        int hour = timeinfo.tm_hour % 12;
+        if (hour == 0)
+          hour = 12;
+        sprintf(buf, "%02d%02d%02d",
+                hour,
+                timeinfo.tm_min,
+                timeinfo.tm_sec);
+      }
+      else
+      {
+        sprintf(buf, "%02d%02d%02d",
+                timeinfo.tm_hour,
+                timeinfo.tm_min,
+                timeinfo.tm_sec);
+      }
+
+      inputString = String(buf);
+
+      encodeAndPack();
+
+      Serial.printf("Time: %02d:%02d:%02d\n",
+                    timeinfo.tm_hour,
+                    timeinfo.tm_min,
+                    timeinfo.tm_sec);
+    }
+    delay(1000);
+  }
+
+  // ============================================================
+  // Handle lost connection
+  // ============================================================
+  bool connected = (WiFi.status() == WL_CONNECTED);
+
+  // ---- WiFi reconnect logic ----
+  if (!connected)
+  {
+    if (millis() - lastWiFiRetry >= wifiRetryInterval)
+    {
+      lastWiFiRetry = millis();
+
+      Serial.println("WiFi lost. Reconnecting...");
+
+      WiFi.disconnect();
+      WiFi.begin(ssid, password);
+    }
+  }
+
+  // ---- Detect WiFi restoration ----
+  if (connected && !wasConnected)
+  {
+    Serial.println("WiFi restored.");
+    synchronizeClock();
+  }
+
+  wasConnected = connected;
 }
