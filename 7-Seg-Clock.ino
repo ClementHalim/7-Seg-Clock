@@ -27,7 +27,185 @@ Right digits
 
 // ======================= WIFI =======================
 #include <WiFi.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
 #include "wifi_credentials.h"
+WebServer server(80);
+
+// ====================== WEBSITE STUFF ===============
+const char webpage[] = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+
+<title>Clock Control</title>
+
+<style>
+
+body
+{
+    font-family: Arial, sans-serif;
+    background-color: #111;
+    color: white;
+
+    max-width: 600px;
+    margin: auto;
+    padding: 20px;
+}
+
+h1
+{
+    text-align: center;
+}
+
+.card
+{
+    background: #222;
+    padding: 15px;
+    border-radius: 10px;
+    margin-bottom: 15px;
+}
+
+button
+{
+    width: 100%;
+    padding: 12px;
+
+    margin-top: 8px;
+
+    border: none;
+    border-radius: 8px;
+
+    background-color: #3b82f6;
+    color: white;
+
+    font-size: 16px;
+    cursor: pointer;
+}
+
+button:hover
+{
+    background-color: #2563eb;
+}
+
+input[type=text]
+{
+    width: 100%;
+    padding: 10px;
+
+    margin-top: 8px;
+    margin-bottom: 8px;
+
+    box-sizing: border-box;
+}
+
+input[type=range]
+{
+    width: 100%;
+}
+
+.status
+{
+    line-height: 1.8;
+}
+
+.footer
+{
+    text-align: center;
+    color: #888;
+    margin-top: 20px;
+    font-size: 12px;
+}
+
+</style>
+</head>
+
+<body>
+
+<h1>🕒 Clock.local</h1>
+
+<div class="card">
+
+<h2>Status</h2>
+
+<div class="status">
+
+<b>Mode:</b> %MODE%<br>
+<b>Format:</b> %FORMAT%<br>
+<b>Brightness:</b> %BRIGHTNESS%<br>
+<b>IP:</b> %IP%
+
+</div>
+
+</div>
+
+<div class="card">
+
+<h2>Display Controls</h2>
+
+<a href="/mode">
+<button>
+Toggle Clock / Text Mode
+</button>
+</a>
+
+<a href="/timeformat">
+<button>
+Toggle 12 / 24 Hour
+</button>
+</a>
+
+</div>
+
+<div class="card">
+
+<h2>Brightness</h2>
+
+<form action="/brightness">
+
+<input
+    type="range"
+    min="0"
+    max="255"
+    name="value"
+    value="%BRIGHTNESS%">
+
+<button type="submit">
+Apply Brightness
+</button>
+
+</form>
+
+</div>
+
+<div class="card">
+
+<h2>Text Message</h2>
+
+<form action="/setText">
+
+<input
+    type="text"
+    name="text"
+    value="%TEXT%">
+
+<button type="submit">
+Update Text
+</button>
+
+</form>
+
+</div>
+
+<div class="footer">
+ESP32 NTP Clock Controller
+</div>
+
+</body>
+</html>
+)rawliteral";
 
 // ===== CLOCK IMPLEMENTATION & WIFI RECONNECT ========
 #include <time.h>
@@ -44,9 +222,15 @@ const unsigned long colonPeriod = 500; // 500 ms on, 500 ms off\
 bool colonOn = true;
 
 // =====================SETTINGS======================
+enum DisplayMode
+{
+  MODE_TEXT = 0,
+  MODE_CLOCK = 1
+};
+
 struct Settings
 {
-  int clockMode = 1;
+  int mode = MODE_CLOCK;
 
   bool twelveHour = true;
 
@@ -70,6 +254,11 @@ int sdiPin = 19;
 int lePin = 21;
 int oePin = 22;
 int buzzerPin = 23;
+
+// ======================= Brightness =======================
+const int pwmChannel = 0;
+const int pwmFreq = 240;
+const int pwmResolution = 8;
 
 // ======================= TIMER =======================
 hw_timer_t *timer = NULL;
@@ -334,9 +523,7 @@ void getNTPTime()
 void synchronizeClock()
 {
   Serial.println("Synchronizing clock...");
-
   configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
-
   struct tm timeinfo;
 
   if (getLocalTime(&timeinfo, 10000))
@@ -355,7 +542,7 @@ void synchronizeClock()
 // ============================================================
 void setupDisplay()
 {
-  if (settings.clockMode == 0)
+  if (settings.mode == MODE_TEXT)
   {
     inputString = settings.text;
     return;
@@ -363,7 +550,7 @@ void setupDisplay()
 
   struct tm timeinfo;
 
-  if (!getLocalTime(&timeinfo) && settings.clockMode == 1)
+  if (!getLocalTime(&timeinfo) && settings.mode == MODE_CLOCK)
   {
     Serial.println("getLocalTime failed");
     inputString = "000000";
@@ -436,7 +623,7 @@ void encodeAndPack()
 
   const uint16_t colonMask = (1 << 4) | (1 << 8);
   // Only blink the colon in clock mode
-  if (settings.clockMode == 1 && !colonOn)
+  if (settings.mode == MODE_CLOCK && !colonOn)
   {
     w0 ^= colonMask;
     w1 ^= colonMask;
@@ -493,6 +680,86 @@ void IRAM_ATTR onClock()
     }
   }
 }
+
+// ========================= Webpage Handlers ================
+
+void handleRoot()
+{
+  String html = webpage;
+
+  html.replace("%MODE%", settings.mode == MODE_CLOCK ? "CLOCK" : "TEXT");
+
+  html.replace("%FORMAT%", settings.twelveHour ? "12 Hour" : "24 Hour");
+
+  html.replace("%BRIGHTNESS%", String((settings.brightness * 100) / 255) + "%");
+
+  html.replace("%TEXT%", settings.text);
+
+  html.replace("%IP%", WiFi.localIP().toString());
+
+  server.send(200, "text/html", html);
+}
+
+void handleSetText()
+{
+  if (server.hasArg("text"))
+  {
+    settings.text = server.arg("text");
+    settings.mode = MODE_TEXT;
+    inputString = settings.text;
+    scrollPos = 0;
+    encodeAndPack();
+
+    Serial.print("New text: ");
+    Serial.println(settings.text);
+  }
+
+  server.sendHeader("Location", "/");
+  server.send(302, "text/plain", "");
+}
+
+void handleMode()
+{
+  if (settings.mode == MODE_CLOCK)
+  {
+    settings.mode = MODE_TEXT;
+    inputString = settings.text;
+    encodeAndPack();
+  }
+  else
+  {
+    settings.mode = MODE_CLOCK;
+  }
+
+  Serial.print("Mode: ");
+  Serial.println(settings.mode);
+
+  server.sendHeader("Location", "/");
+  server.send(302, "text/plain", "");
+}
+
+void handleTimeFormat()
+{
+  settings.twelveHour = !settings.twelveHour;
+
+  server.sendHeader("Location", "/");
+  server.send(302, "text/plain", "");
+}
+
+void handleBrightness()
+{
+  if (server.hasArg("value"))
+  {
+    settings.brightness =
+        constrain(server.arg("value").toInt(), 0, 255);
+
+    ledcWrite(pwmChannel, 255 - settings.brightness);
+  }
+
+  server.sendHeader("Location", "/");
+  server.send(302, "text/plain", "");
+}
+
 // ---------------- SETUP ----------------
 void setup()
 {
@@ -507,15 +774,35 @@ void setup()
   digitalWrite(sdiPin, LOW);
   digitalWrite(lePin, LOW);
 
-  const int pwmChannel = 0;
-  const int pwmFreq = 240;
-  const int pwmResolution = 8;
-
   ledcSetup(pwmChannel, pwmFreq, pwmResolution);
   ledcAttachPin(oePin, pwmChannel);
   ledcWrite(pwmChannel, settings.brightness);
 
   connectWiFi();
+
+  // Webpage Setup
+  if (MDNS.begin("clock"))
+  {
+    MDNS.addService("http", "tcp", 80);
+
+    Serial.println("mDNS started");
+    Serial.println("Open http://clock.local");
+  }
+  else
+  {
+    Serial.println("mDNS failed");
+  }
+
+  server.on("/", handleRoot);
+  server.on("/setText", handleSetText);
+  server.on("/mode", handleMode);
+  server.on("/timeformat", handleTimeFormat);
+  server.on("/brightness", handleBrightness);
+
+  server.begin();
+
+  Serial.println("Web server started");
+
   getNTPTime();
   setupDisplay();
   encodeAndPack();
@@ -529,6 +816,8 @@ void setup()
 
 void loop()
 {
+  // =================== Handle Webpage ========================
+  server.handleClient();
 
   // ============================================================
   // LOOP (SCROLL ENGINE)
@@ -559,7 +848,7 @@ void loop()
   // ============================================================
   // Colon blink
   // ============================================================
-  if (settings.clockMode == 1 && millis() - lastColonToggle >= colonPeriod)
+  if (settings.mode == MODE_CLOCK && millis() - lastColonToggle >= colonPeriod)
   {
     lastColonToggle = millis();
     colonOn = !colonOn;
@@ -571,7 +860,7 @@ void loop()
   // Update the clock time
   // ============================================================
   struct tm timeinfo;
-  if (settings.clockMode == 1)
+  if (settings.mode == MODE_CLOCK)
   {
     if (getLocalTime(&timeinfo))
     {
