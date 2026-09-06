@@ -170,7 +170,7 @@ Toggle 12 / 24 Hour
     min="0"
     max="255"
     name="value"
-    value="%BRIGHTNESS%">
+    value="%BRIGHTNESS_VALUE%">
 
 <button type="submit">
 Apply Brightness
@@ -696,6 +696,8 @@ void handleRoot()
   html.replace("%TEXT%", settings.text);
 
   html.replace("%IP%", WiFi.localIP().toString());
+
+  html.replace("%BRIGHTNESS_VALUE%", String(settings.brightness));
 
   server.send(200, "text/html", html);
 }
