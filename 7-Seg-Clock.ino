@@ -225,7 +225,8 @@ bool colonOn = true;
 enum DisplayMode
 {
   MODE_TEXT = 0,
-  MODE_CLOCK = 1
+  MODE_CLOCK = 1,
+  MODE_COUNTDOWN = 2
 };
 
 struct Settings
@@ -240,6 +241,20 @@ struct Settings
 };
 
 Settings settings;
+
+// ======================= COUNTDOWN =======================
+
+struct Countdown
+{
+  bool running = false;
+  bool paused = false;
+
+  unsigned long duration = 0;
+  unsigned long endTime = 0;
+  unsigned long remaining = 0;
+};
+
+Countdown countdown;
 
 // ======================= NTP =======================
 const char *ntpServer = "pool.ntp.org";
@@ -585,6 +600,115 @@ void setupDisplay()
 }
 
 // ============================================================
+// Countdown Mode
+// ============================================================
+void startCountdown(unsigned long duration)
+{
+  countdown.duration = duration;
+  countdown.remaining = duration;
+  countdown.endTime = millis() + duration;
+
+  countdown.running = true;
+  countdown.paused = false;
+
+  Serial.println("Countdown started.");
+}
+
+unsigned long getCountdownRemaining()
+{
+  if (countdown.paused)
+    return countdown.remaining;
+
+  if (!countdown.running)
+    return countdown.remaining;
+
+  unsigned long now = millis();
+
+  if (now >= countdown.endTime)
+  {
+    countdown.remaining = 0;
+    countdown.running = false;
+    countdown.paused = false;
+
+    Serial.println("Countdown finished.");
+
+    return 0;
+  }
+
+  countdown.remaining = countdown.endTime - now;
+
+  return countdown.remaining;
+}
+
+String getCountdownString()
+{
+  unsigned long remaining = getCountdownRemaining();
+
+  unsigned long totalSeconds = remaining / 1000;
+
+  int hours = totalSeconds / 3600;
+  int minutes = (totalSeconds % 3600) / 60;
+  int seconds = totalSeconds % 60;
+
+  char buf[9];
+
+  sprintf(buf, "%02d%02d%02d",
+          hours,
+          minutes,
+          seconds);
+
+  return String(buf);
+}
+
+void pauseCountdown()
+{
+  if (!countdown.running)
+    return;
+
+  unsigned long now = millis();
+
+  if (now >= countdown.endTime)
+  {
+    countdown.remaining = 0;
+    countdown.running = false;
+    countdown.paused = false;
+
+    Serial.println("Countdown finished.");
+    return;
+  }
+
+  countdown.remaining = countdown.endTime - now;
+
+  countdown.running = false;
+  countdown.paused = true;
+
+  Serial.println("Countdown paused.");
+}
+
+void resumeCountdown()
+{
+  if (!countdown.paused)
+    return;
+
+  countdown.endTime = millis() + countdown.remaining;
+
+  countdown.running = true;
+  countdown.paused = false;
+
+  Serial.println("Countdown resumed.");
+}
+
+void resetCountdown()
+{
+  countdown.running = false;
+  countdown.paused = false;
+
+  countdown.remaining = countdown.duration;
+
+  Serial.println("Countdown reset.");
+}
+
+// ============================================================
 // PACK 6 CHARS → 3x 16-bit WORDS
 // ============================================================
 void encodeAndPack()
@@ -622,8 +746,8 @@ void encodeAndPack()
   w2 = (displayChars[4] | displayChars[5]);
 
   const uint16_t colonMask = (1 << 4) | (1 << 8);
-  // Only blink the colon in clock mode
-  if (settings.mode == MODE_CLOCK && !colonOn)
+  // Only blink the colon in clock or countdown mode
+  if ((settings.mode == MODE_CLOCK || settings.mode == MODE_COUNTDOWN) && !colonOn)
   {
     w0 ^= colonMask;
     w1 ^= colonMask;
@@ -814,6 +938,9 @@ void setup()
   timerAlarmWrite(timer, 500, true);
   timerAlarmEnable(timer);
   lastScrollTime = millis();
+
+  startCountdown(10UL * 1000UL);
+  settings.mode = MODE_COUNTDOWN;
 }
 
 void loop()
@@ -850,7 +977,7 @@ void loop()
   // ============================================================
   // Colon blink
   // ============================================================
-  if (settings.mode == MODE_CLOCK && millis() - lastColonToggle >= colonPeriod)
+  if ((settings.mode == MODE_CLOCK || settings.mode == MODE_COUNTDOWN) && millis() - lastColonToggle >= colonPeriod)
   {
     lastColonToggle = millis();
     colonOn = !colonOn;
@@ -896,6 +1023,12 @@ void loop()
                     timeinfo.tm_sec);
     }
     delay(1000);
+  }
+
+  if (settings.mode == MODE_COUNTDOWN)
+  {
+    inputString = getCountdownString();
+    encodeAndPack();
   }
 
   // ============================================================
